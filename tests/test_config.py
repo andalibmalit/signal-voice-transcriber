@@ -95,10 +95,10 @@ def test_default_backend_is_local(monkeypatch):
     assert cfg.transcription_backend == "local"
 
 
-def test_default_whisper_model_is_small(monkeypatch):
+def test_default_whisper_model_is_large_v3(monkeypatch):
     monkeypatch.delenv("WHISPER_MODEL", raising=False)
     cfg = Config(transcribe_mode="own_only")
-    assert cfg.whisper_model == "small"
+    assert cfg.whisper_model == "large-v3"
 
 
 def test_new_config_fields_have_defaults(monkeypatch):

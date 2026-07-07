@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 
 import aiohttp
 import pytest
@@ -9,9 +10,22 @@ from unittest.mock import patch, AsyncMock, MagicMock
 import signal_transcriber.listener as listener_mod
 from signal_transcriber.listener import (
     _should_transcribe,
+    _should_send_alert,
     _handle_message,
     _VoiceJob,
 )
+
+
+def _exception_frame(
+    msg: str = "getServerGuid(...) must not be null",
+    typ: str = "NullPointerException",
+) -> str:
+    """Helper to build a top-level signal-cli exception frame."""
+    return json.dumps({
+        "exception": {"message": msg, "type": typ},
+        "envelope": {"source": None, "timestamp": None},
+        "account": "+10000000000",
+    })
 
 
 
@@ -267,3 +281,71 @@ async def test_listen_exits_promptly_on_idle_shutdown(config) -> None:
         await asyncio.sleep(0.1)  # let it connect and enter receive loop
         shutdown.set()
         await asyncio.wait_for(task, timeout=2.0)  # must exit promptly
+
+
+def test_exception_frame_logs_error_and_no_queue(config, caplog):
+    """A signal-cli exception frame logs ERROR, enqueues nothing, alerts once."""
+    listener_mod._config = config
+
+    with caplog.at_level(logging.ERROR, logger="signal_transcriber.listener"):
+        with patch("signal_transcriber.listener.asyncio.create_task") as mock_task:
+            _handle_message(_exception_frame())
+
+    assert len(listener_mod._queues) == 0
+    assert any(
+        "NullPointerException" in r.getMessage() for r in caplog.records
+    )
+    mock_task.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_exception_frame_alert_throttled(config):
+    """Alerts fire at most once per cooldown window, released after it elapses."""
+    config.signal_alert_cooldown_minutes = 60
+    listener_mod._config = config
+
+    with patch("signal_transcriber.listener.send_reply", new=AsyncMock()) as send, \
+         patch("signal_transcriber.listener.time.monotonic") as mono:
+        mono.return_value = 1000.0
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)  # let the created task run
+        assert send.await_count == 1
+        args = send.await_args.args
+        assert args[1] == config.signal_number  # Note-to-Self recipient
+        assert args[3] == 0                      # plain message (no quote)
+
+        mono.return_value = 1000.0 + 30 * 60  # 30 min < 60 → suppressed
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)
+        assert send.await_count == 1
+
+        mono.return_value = 1000.0 + 61 * 60  # > 60 min → released
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)
+        assert send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_exception_frame_alert_send_failure_is_swallowed(config):
+    """A failing alert send must not crash _handle_message."""
+    listener_mod._config = config
+
+    with patch(
+        "signal_transcriber.listener.send_reply",
+        new=AsyncMock(side_effect=RuntimeError("signal-cli down")),
+    ):
+        _handle_message(_exception_frame())  # must not raise
+        await asyncio.sleep(0)  # task runs, logs, swallows
+
+    assert len(listener_mod._queues) == 0
+
+
+def test_should_send_alert_throttle_window():
+    """_should_send_alert returns True once per cooldown window."""
+    with patch("signal_transcriber.listener.time.monotonic") as mono:
+        mono.return_value = 1000.0
+        assert _should_send_alert(3600) is True   # first ever
+        mono.return_value = 1000.0 + 1800
+        assert _should_send_alert(3600) is False  # 30 min < 60
+        mono.return_value = 1000.0 + 3700
+        assert _should_send_alert(3600) is True   # window elapsed

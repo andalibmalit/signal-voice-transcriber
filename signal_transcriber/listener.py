@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import signal
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import NamedTuple
@@ -20,6 +21,9 @@ _config: Config | None = None
 _backend: TranscriptionBackend | None = None
 _seen: OrderedDict[tuple[str, str], None] = OrderedDict()
 _SEEN_MAX = 1000
+
+# Throttle for signal-cli exception-frame alerts (monotonic clock)
+_last_alert_monotonic: float | None = None
 
 # Per-recipient queues and worker tasks for ordered processing
 _queues: dict[str, asyncio.Queue] = {}
@@ -123,6 +127,24 @@ async def listen(
     logger.info("Listener shut down")
 
 
+def _should_send_alert(cooldown_seconds: float) -> bool:
+    """Return True at most once per cooldown window (monotonic-clock throttle)."""
+    global _last_alert_monotonic
+    now = time.monotonic()
+    if _last_alert_monotonic is None or (now - _last_alert_monotonic) >= cooldown_seconds:
+        _last_alert_monotonic = now
+        return True
+    return False
+
+
+async def _send_exception_alert(config: Config, text: str) -> None:
+    """Send a Note-to-Self alert; never raise (outbound is independent of inbound)."""
+    try:
+        await send_reply(config, config.signal_number, text, 0, config.signal_number)
+    except Exception:
+        logger.exception("Failed to send exception-frame alert")
+
+
 def _should_transcribe(source: str, config: Config) -> bool:
     """Check if this sender's voice messages should be transcribed."""
     mode = config.transcribe_mode.lower()
@@ -147,6 +169,33 @@ def _handle_message(raw: str) -> None:
         return
 
     logger.debug("Raw: %s", raw[:2000])
+
+    # signal-cli reports internal failures as a top-level "exception" frame (sibling
+    # of "envelope") with a null-source envelope.  These mean inbound messages are
+    # being dropped (e.g. the getServerGuid NPE from a stale signal-cli image).  Log
+    # every occurrence and alert Note-to-Self, throttled to avoid spamming.
+    exc = msg.get("exception")
+    if exc is not None:
+        exc_type = exc.get("type", "?")
+        exc_msg = exc.get("message", "")
+        account = msg.get("account", "?")
+        logger.error(
+            "signal-cli exception frame (%s: %s) account=%s — inbound messages are "
+            "being dropped; signal-api may need a re-pull/restart",
+            exc_type, exc_msg, account,
+        )
+        cooldown = _config.signal_alert_cooldown_minutes * 60
+        if _should_send_alert(cooldown):
+            alert = (
+                f"⚠️ signal-transcriber: signal-cli is erroring "
+                f"({exc_type}: {exc_msg}). Voice notes are being dropped — "
+                f"check the signal-api container on the VM."
+            )
+            try:
+                asyncio.create_task(_send_exception_alert(_config, alert))
+            except RuntimeError:
+                logger.exception("No running loop to schedule exception alert")
+        return
 
     envelope = msg.get("envelope", msg)
     source = envelope.get("source", envelope.get("sourceNumber", "unknown"))
