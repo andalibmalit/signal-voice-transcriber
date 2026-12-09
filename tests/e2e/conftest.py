@@ -9,18 +9,14 @@ from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from dotenv import load_dotenv
 
-# Load .env before imports that read os.environ for Config defaults
-load_dotenv()
+from signal_transcriber.backends import TranscriptionResult
+from signal_transcriber.config import Config
+from signal_transcriber.listener import listen
+import signal_transcriber.listener as listener_mod
+import signal_transcriber.formatter as formatter_mod
 
-from signal_transcriber.backends import TranscriptionResult  # noqa: E402
-from signal_transcriber.config import Config  # noqa: E402
-from signal_transcriber.listener import listen  # noqa: E402
-import signal_transcriber.listener as listener_mod  # noqa: E402
-import signal_transcriber.formatter as formatter_mod  # noqa: E402
-
-from .mock_signal_server import MockSignalServer  # noqa: E402
+from .mock_signal_server import MockSignalServer
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 

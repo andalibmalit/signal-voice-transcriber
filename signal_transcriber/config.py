@@ -34,6 +34,9 @@ class Config:
     log_level: str = field(
         default_factory=lambda: os.getenv("LOG_LEVEL", "INFO")
     )
+    signal_alert_cooldown_minutes: int = field(
+        default_factory=lambda: int(os.getenv("SIGNAL_ALERT_COOLDOWN_MINUTES", "60"))
+    )
     max_audio_size_mb: int = field(
         default_factory=lambda: int(os.getenv("MAX_AUDIO_SIZE_MB", "25"))
     )

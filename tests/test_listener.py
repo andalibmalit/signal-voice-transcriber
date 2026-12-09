@@ -1,17 +1,34 @@
 import asyncio
 import contextlib
 import json
+import logging
 
 import aiohttp
 import pytest
 from unittest.mock import patch, AsyncMock, MagicMock
 
 import signal_transcriber.listener as listener_mod
+from signal_transcriber.backends import QuotaExhaustedError
 from signal_transcriber.listener import (
+    _ALERT_SIGNAL_CLI,
+    _process_voice_message,
     _should_transcribe,
+    _should_send_alert,
     _handle_message,
     _VoiceJob,
 )
+
+
+def _exception_frame(
+    msg: str = "getServerGuid(...) must not be null",
+    typ: str = "NullPointerException",
+) -> str:
+    """Helper to build a top-level signal-cli exception frame."""
+    return json.dumps({
+        "exception": {"message": msg, "type": typ},
+        "envelope": {"source": None, "timestamp": None},
+        "account": "+10000000000",
+    })
 
 
 
@@ -267,3 +284,230 @@ async def test_listen_exits_promptly_on_idle_shutdown(config) -> None:
         await asyncio.sleep(0.1)  # let it connect and enter receive loop
         shutdown.set()
         await asyncio.wait_for(task, timeout=2.0)  # must exit promptly
+
+
+def _closing_create_task():
+    """A create_task replacement that closes the coroutine (no un-awaited warning)
+    and returns a task-like mock, for sync tests without a running loop."""
+    def _fake(coro):
+        coro.close()
+        return MagicMock()
+    return _fake
+
+
+def test_exception_frame_logs_error_and_no_queue(config, caplog):
+    """A signal-cli exception frame logs ERROR, enqueues nothing, alerts once."""
+    listener_mod._config = config
+
+    with caplog.at_level(logging.ERROR, logger="signal_transcriber.listener"):
+        with patch("signal_transcriber.listener.asyncio.create_task",
+                   side_effect=_closing_create_task()) as mock_task:
+            _handle_message(_exception_frame())
+
+    assert len(listener_mod._queues) == 0
+    assert any("NullPointerException" in r.getMessage() for r in caplog.records)
+    mock_task.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_exception_frame_alert_throttled(config):
+    """Alerts fire at most once per cooldown window, released after it elapses."""
+    config.signal_alert_cooldown_minutes = 60
+    listener_mod._config = config
+
+    with patch("signal_transcriber.listener.send_reply", new=AsyncMock()) as send, \
+         patch("signal_transcriber.listener.time.monotonic") as mono:
+        mono.return_value = 1000.0
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)  # let the created task run
+        assert send.await_count == 1
+        args = send.await_args.args
+        assert args[1] == config.signal_number  # Note-to-Self recipient
+        assert args[3] == 0                      # plain message (no quote)
+
+        mono.return_value = 1000.0 + 30 * 60  # 30 min < 60 → suppressed
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)
+        assert send.await_count == 1
+
+        mono.return_value = 1000.0 + 61 * 60  # > 60 min → released
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)
+        assert send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_exception_frame_retries_after_failed_send(config):
+    """A failed send must not crash _handle_message nor burn the cooldown — the
+    next frame retries immediately even though we're inside the cooldown window."""
+    config.signal_alert_cooldown_minutes = 60
+    listener_mod._config = config
+
+    with patch("signal_transcriber.listener.send_reply",
+               new=AsyncMock(side_effect=RuntimeError("signal-cli down"))) as send, \
+         patch("signal_transcriber.listener.time.monotonic") as mono:
+        mono.return_value = 1000.0
+        _handle_message(_exception_frame())  # must not raise
+        await asyncio.sleep(0)
+        assert send.await_count == 1
+        assert len(listener_mod._queues) == 0
+
+        mono.return_value = 1001.0  # 1s later, deep inside the 60-min cooldown
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)
+        assert send.await_count == 2  # retried because the first send failed
+
+
+@pytest.mark.asyncio
+async def test_exception_frame_cooldown_zero_is_clamped(config):
+    """A misconfigured cooldown of 0 is clamped to a 1-minute floor, not a flood."""
+    config.signal_alert_cooldown_minutes = 0
+    listener_mod._config = config
+
+    with patch("signal_transcriber.listener.send_reply", new=AsyncMock()) as send, \
+         patch("signal_transcriber.listener.time.monotonic") as mono:
+        mono.return_value = 1000.0
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)
+        assert send.await_count == 1
+
+        mono.return_value = 1005.0  # 5s later, < clamped 60s floor
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)
+        assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_exception_frame_with_datamessage_still_transcribes(config):
+    """An exception frame carrying a real voice dataMessage is not dropped."""
+    config.transcribe_mode = "all"
+    listener_mod._config = config
+
+    raw = json.dumps({
+        "exception": {"message": "warn", "type": "SomeWarning"},
+        "envelope": {
+            "source": "+10000000000",
+            "timestamp": 5555555555,
+            "dataMessage": {
+                "attachments": [{"voiceNote": True, "id": "att_x", "size": 1000}],
+            },
+        },
+    })
+
+    with patch("signal_transcriber.listener.send_reply", new=AsyncMock()), \
+         patch("signal_transcriber.listener.asyncio.create_task",
+               side_effect=_closing_create_task()):
+        _handle_message(raw)
+
+    assert listener_mod._queues["+10000000000"].qsize() == 1
+
+
+def test_should_send_alert_throttle_and_in_flight():
+    """_should_send_alert blocks concurrent sends and respects the cooldown since
+    the last *successful* alert."""
+    kind = _ALERT_SIGNAL_CLI
+    with patch("signal_transcriber.listener.time.monotonic") as mono:
+        mono.return_value = 1000.0
+        assert _should_send_alert(kind, 3600) is True   # first attempt allowed
+        assert _should_send_alert(kind, 3600) is False  # in-flight blocks a second
+
+        # simulate the send completing successfully
+        listener_mod._alerts_in_flight.discard(kind)
+        listener_mod._last_alert_monotonic[kind] = 1000.0
+
+        mono.return_value = 1000.0 + 1800
+        assert _should_send_alert(kind, 3600) is False  # within cooldown
+        mono.return_value = 1000.0 + 3700
+        assert _should_send_alert(kind, 3600) is True   # window elapsed
+
+
+# --- Provider credit exhaustion (issue #1) ---
+
+_QUOTA_ERR = QuotaExhaustedError(
+    "OpenAI credits are exhausted. Top up at "
+    "https://platform.openai.com/settings/organization/billing/"
+)
+_PEER = "+15550001111"
+
+
+async def _run_failing_job(config, exc: Exception, recipient: str = _PEER) -> AsyncMock:
+    """Run _process_voice_message with a backend that raises `exc`; return the
+    send_reply mock."""
+    backend = AsyncMock()
+    backend.transcribe.side_effect = exc
+    listener_mod._backend = backend
+    with patch("signal_transcriber.listener.download_attachment",
+               new=AsyncMock(return_value=MagicMock(exists=lambda: False))), \
+         patch("signal_transcriber.listener.send_reply", new=AsyncMock()) as send:
+        await _process_voice_message(
+            attachment={"id": "att_q", "size": 1000},
+            config=config,
+            recipient=recipient,
+            quote_timestamp=4242,
+            quote_author=recipient,
+        )
+    return send
+
+
+@pytest.mark.asyncio
+async def test_quota_error_generic_reply_and_note_to_self_alert(config, caplog):
+    """Credit exhaustion: the conversation gets only the generic reply, and the
+    specific cause goes to Note-to-Self — never to the other party."""
+    with caplog.at_level(logging.ERROR, logger="signal_transcriber.listener"):
+        send = await _run_failing_job(config, _QUOTA_ERR)
+
+    assert send.await_count == 2
+    convo, alert = (c.args for c in send.await_args_list)
+    # 1) generic, quoted reply to the conversation
+    assert convo[1] == _PEER
+    assert convo[2] == "Could not transcribe this voice message."
+    assert convo[3] == 4242
+    # 2) specific alert to Note-to-Self, unquoted
+    assert alert[1] == config.signal_number
+    assert "OpenAI credits are exhausted" in alert[2]
+    assert "platform.openai.com/settings/organization/billing" in alert[2]
+    assert alert[3] == 0
+    # Clear one-line log, no traceback
+    quota_logs = [r for r in caplog.records if "credits are exhausted" in r.getMessage()]
+    assert len(quota_logs) == 1 and quota_logs[0].exc_info is None
+
+
+@pytest.mark.asyncio
+async def test_quota_alert_throttled_across_messages(config):
+    """A second failed voice note within the cooldown gets the generic reply but
+    no second Note-to-Self alert."""
+    config.signal_alert_cooldown_minutes = 60
+    with patch("signal_transcriber.listener.time.monotonic", return_value=1000.0):
+        first = await _run_failing_job(config, _QUOTA_ERR)
+    with patch("signal_transcriber.listener.time.monotonic", return_value=1000.0 + 300):
+        second = await _run_failing_job(config, _QUOTA_ERR)
+
+    assert first.await_count == 2
+    assert second.await_count == 1
+    assert second.await_args.args[2] == "Could not transcribe this voice message."
+
+
+@pytest.mark.asyncio
+async def test_quota_alert_not_suppressed_by_signal_cli_alert(config):
+    """A recent signal-cli alert doesn't swallow the credits alert."""
+    config.signal_alert_cooldown_minutes = 60
+    with patch("signal_transcriber.listener.time.monotonic", return_value=1000.0):
+        listener_mod._last_alert_monotonic[_ALERT_SIGNAL_CLI] = 1000.0
+        send = await _run_failing_job(config, _QUOTA_ERR)
+    assert send.await_count == 2
+    assert send.await_args_list[1].args[1] == config.signal_number
+
+
+@pytest.mark.asyncio
+async def test_other_errors_send_no_alert(config, caplog):
+    """Non-quota failures keep the old behavior: generic reply, traceback logged,
+    no Note-to-Self alert."""
+    with caplog.at_level(logging.ERROR, logger="signal_transcriber.listener"):
+        send = await _run_failing_job(config, RuntimeError("Whisper exploded"))
+
+    assert send.await_count == 1
+    assert send.await_args.args[2] == "Could not transcribe this voice message."
+    assert any(
+        "Failed to process voice message" in r.getMessage() and r.exc_info
+        for r in caplog.records
+    )
