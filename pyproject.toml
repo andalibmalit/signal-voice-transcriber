@@ -1,5 +1,8 @@
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# Never collect (or stat) the real .env: it holds secrets, and the sandbox
+# denies access to it, which otherwise aborts collection.
+addopts = "--ignore=.env"
 markers = [
     "e2e: End-to-end tests using mock signal server",
 ]
