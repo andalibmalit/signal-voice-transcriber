@@ -283,18 +283,26 @@ async def test_listen_exits_promptly_on_idle_shutdown(config) -> None:
         await asyncio.wait_for(task, timeout=2.0)  # must exit promptly
 
 
+def _closing_create_task():
+    """A create_task replacement that closes the coroutine (no un-awaited warning)
+    and returns a task-like mock, for sync tests without a running loop."""
+    def _fake(coro):
+        coro.close()
+        return MagicMock()
+    return _fake
+
+
 def test_exception_frame_logs_error_and_no_queue(config, caplog):
     """A signal-cli exception frame logs ERROR, enqueues nothing, alerts once."""
     listener_mod._config = config
 
     with caplog.at_level(logging.ERROR, logger="signal_transcriber.listener"):
-        with patch("signal_transcriber.listener.asyncio.create_task") as mock_task:
+        with patch("signal_transcriber.listener.asyncio.create_task",
+                   side_effect=_closing_create_task()) as mock_task:
             _handle_message(_exception_frame())
 
     assert len(listener_mod._queues) == 0
-    assert any(
-        "NullPointerException" in r.getMessage() for r in caplog.records
-    )
+    assert any("NullPointerException" in r.getMessage() for r in caplog.records)
     mock_task.assert_called_once()
 
 
@@ -326,26 +334,84 @@ async def test_exception_frame_alert_throttled(config):
 
 
 @pytest.mark.asyncio
-async def test_exception_frame_alert_send_failure_is_swallowed(config):
-    """A failing alert send must not crash _handle_message."""
+async def test_exception_frame_retries_after_failed_send(config):
+    """A failed send must not crash _handle_message nor burn the cooldown — the
+    next frame retries immediately even though we're inside the cooldown window."""
+    config.signal_alert_cooldown_minutes = 60
     listener_mod._config = config
 
-    with patch(
-        "signal_transcriber.listener.send_reply",
-        new=AsyncMock(side_effect=RuntimeError("signal-cli down")),
-    ):
+    with patch("signal_transcriber.listener.send_reply",
+               new=AsyncMock(side_effect=RuntimeError("signal-cli down"))) as send, \
+         patch("signal_transcriber.listener.time.monotonic") as mono:
+        mono.return_value = 1000.0
         _handle_message(_exception_frame())  # must not raise
-        await asyncio.sleep(0)  # task runs, logs, swallows
+        await asyncio.sleep(0)
+        assert send.await_count == 1
+        assert len(listener_mod._queues) == 0
 
-    assert len(listener_mod._queues) == 0
+        mono.return_value = 1001.0  # 1s later, deep inside the 60-min cooldown
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)
+        assert send.await_count == 2  # retried because the first send failed
 
 
-def test_should_send_alert_throttle_window():
-    """_should_send_alert returns True once per cooldown window."""
+@pytest.mark.asyncio
+async def test_exception_frame_cooldown_zero_is_clamped(config):
+    """A misconfigured cooldown of 0 is clamped to a 1-minute floor, not a flood."""
+    config.signal_alert_cooldown_minutes = 0
+    listener_mod._config = config
+
+    with patch("signal_transcriber.listener.send_reply", new=AsyncMock()) as send, \
+         patch("signal_transcriber.listener.time.monotonic") as mono:
+        mono.return_value = 1000.0
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)
+        assert send.await_count == 1
+
+        mono.return_value = 1005.0  # 5s later, < clamped 60s floor
+        _handle_message(_exception_frame())
+        await asyncio.sleep(0)
+        assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_exception_frame_with_datamessage_still_transcribes(config):
+    """An exception frame carrying a real voice dataMessage is not dropped."""
+    config.transcribe_mode = "all"
+    listener_mod._config = config
+
+    raw = json.dumps({
+        "exception": {"message": "warn", "type": "SomeWarning"},
+        "envelope": {
+            "source": "+10000000000",
+            "timestamp": 5555555555,
+            "dataMessage": {
+                "attachments": [{"voiceNote": True, "id": "att_x", "size": 1000}],
+            },
+        },
+    })
+
+    with patch("signal_transcriber.listener.send_reply", new=AsyncMock()), \
+         patch("signal_transcriber.listener.asyncio.create_task",
+               side_effect=_closing_create_task()):
+        _handle_message(raw)
+
+    assert listener_mod._queues["+10000000000"].qsize() == 1
+
+
+def test_should_send_alert_throttle_and_in_flight():
+    """_should_send_alert blocks concurrent sends and respects the cooldown since
+    the last *successful* alert."""
     with patch("signal_transcriber.listener.time.monotonic") as mono:
         mono.return_value = 1000.0
-        assert _should_send_alert(3600) is True   # first ever
+        assert _should_send_alert(3600) is True   # first attempt allowed
+        assert _should_send_alert(3600) is False  # in-flight blocks a second
+
+        # simulate the send completing successfully
+        listener_mod._alert_in_flight = False
+        listener_mod._last_alert_monotonic = 1000.0
+
         mono.return_value = 1000.0 + 1800
-        assert _should_send_alert(3600) is False  # 30 min < 60
+        assert _should_send_alert(3600) is False  # within cooldown
         mono.return_value = 1000.0 + 3700
         assert _should_send_alert(3600) is True   # window elapsed

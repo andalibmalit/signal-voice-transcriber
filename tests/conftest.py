@@ -14,6 +14,8 @@ def _reset_module_state() -> None:
     listener_mod._queues.clear()
     listener_mod._workers.clear()
     listener_mod._last_alert_monotonic = None
+    listener_mod._alert_in_flight = False
+    listener_mod._alert_tasks.clear()
     formatter_mod._openai_client = None
 
 
