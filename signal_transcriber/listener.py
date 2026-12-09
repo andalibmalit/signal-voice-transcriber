@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 import aiohttp
 
-from .backends import TranscriptionBackend, create_backend
+from .backends import QuotaExhaustedError, TranscriptionBackend, create_backend
 from .config import Config
 from .formatter import format_transcript
 from .signal_client import download_attachment, send_reply
@@ -22,12 +22,15 @@ _backend: TranscriptionBackend | None = None
 _seen: OrderedDict[tuple[str, str], None] = OrderedDict()
 _SEEN_MAX = 1000
 
-# Throttle state for signal-cli exception-frame alerts (monotonic clock).
-# _last_alert_monotonic tracks the last *successful* alert; _alert_in_flight
-# prevents concurrent/duplicate sends; _alert_tasks keeps strong references so
-# fire-and-forget send tasks aren't garbage-collected before they complete.
-_last_alert_monotonic: float | None = None
-_alert_in_flight: bool = False
+# Throttle state for Note-to-Self alerts (monotonic clock), keyed by alert kind
+# so one kind can't suppress another.  _last_alert_monotonic tracks each kind's
+# last *successful* alert; _alerts_in_flight prevents concurrent/duplicate
+# sends; _alert_tasks keeps strong references so fire-and-forget send tasks
+# aren't garbage-collected before they complete.
+_ALERT_SIGNAL_CLI = "signal-cli"
+_ALERT_QUOTA = "quota"
+_last_alert_monotonic: dict[str, float] = {}
+_alerts_in_flight: set[str] = set()
 _alert_tasks: set[asyncio.Task] = set()
 
 # Per-recipient queues and worker tasks for ordered processing
@@ -132,44 +135,44 @@ async def listen(
     logger.info("Listener shut down")
 
 
-def _should_send_alert(cooldown_seconds: float) -> bool:
-    """True when an alert should be attempted now: none already in flight and
-    outside the cooldown since the last *successful* alert. A failed send does
-    not advance the cooldown, so alerts resume promptly once sending recovers."""
-    global _alert_in_flight
-    if _alert_in_flight:
+def _alert_cooldown_seconds(config: Config) -> float:
+    """Alert cooldown, clamped to a 1-minute floor so a misconfigured 0 can't flood."""
+    return max(config.signal_alert_cooldown_minutes, 1) * 60
+
+
+def _should_send_alert(kind: str, cooldown_seconds: float) -> bool:
+    """True when an alert of this kind should be attempted now: none already in
+    flight and outside the cooldown since its last *successful* send. A failed
+    send does not advance the cooldown, so alerts resume promptly once sending
+    recovers."""
+    if kind in _alerts_in_flight:
         return False
-    now = time.monotonic()
-    if (
-        _last_alert_monotonic is not None
-        and (now - _last_alert_monotonic) < cooldown_seconds
-    ):
+    last = _last_alert_monotonic.get(kind)
+    if last is not None and (time.monotonic() - last) < cooldown_seconds:
         return False
-    _alert_in_flight = True
+    _alerts_in_flight.add(kind)
     return True
 
 
-async def _send_exception_alert(config: Config, text: str) -> None:
+async def _send_alert(config: Config, kind: str, text: str) -> None:
     """Send a Note-to-Self alert; never raise. Advance the throttle only on a
-    successful send (outbound is independent of inbound decryption)."""
-    global _last_alert_monotonic, _alert_in_flight
+    successful send. Call only after _should_send_alert() returned True."""
     try:
         await send_reply(config, config.signal_number, text, 0, config.signal_number)
-        _last_alert_monotonic = time.monotonic()
+        _last_alert_monotonic[kind] = time.monotonic()
     except Exception:
-        logger.exception("Failed to send exception-frame alert")
+        logger.exception("Failed to send %s alert", kind)
     finally:
-        _alert_in_flight = False
+        _alerts_in_flight.discard(kind)
 
 
-def _schedule_alert(config: Config, text: str) -> None:
+def _schedule_alert(config: Config, kind: str, text: str) -> None:
     """Fire off the alert task, keeping a strong reference until it completes."""
-    global _alert_in_flight
     try:
-        task = asyncio.create_task(_send_exception_alert(config, text))
+        task = asyncio.create_task(_send_alert(config, kind, text))
     except RuntimeError:
-        logger.exception("No running loop to schedule exception alert")
-        _alert_in_flight = False
+        logger.exception("No running loop to schedule %s alert", kind)
+        _alerts_in_flight.discard(kind)
         return
     _alert_tasks.add(task)
     task.add_done_callback(_alert_tasks.discard)
@@ -215,15 +218,13 @@ def _handle_message(raw: str) -> None:
             "being dropped; signal-api may need a re-pull/restart",
             exc_type, exc_msg, account,
         )
-        # Clamp to a 1-minute floor so a misconfigured cooldown of 0 can't flood.
-        cooldown = max(_config.signal_alert_cooldown_minutes, 1) * 60
-        if _should_send_alert(cooldown):
+        if _should_send_alert(_ALERT_SIGNAL_CLI, _alert_cooldown_seconds(_config)):
             alert = (
                 f"⚠️ signal-transcriber: signal-cli is erroring "
                 f"({exc_type}: {exc_msg}). Voice notes are being dropped — "
                 f"check the signal-api container on the VM."
             )
-            _schedule_alert(_config, alert)
+            _schedule_alert(_config, _ALERT_SIGNAL_CLI, alert)
         # Exception frames normally carry no real message; only stop here when
         # there's nothing else to process, so a piggybacked message isn't lost.
         env = msg.get("envelope") or {}
@@ -365,8 +366,16 @@ async def _process_voice_message(
         for chunk in chunks[1:]:
             await send_reply(config, recipient, chunk, 0, quote_author)
 
-    except Exception:
-        logger.exception("Failed to process voice message %s", attachment_id)
+    except Exception as exc:
+        quota_exhausted = isinstance(exc, QuotaExhaustedError)
+        if quota_exhausted:
+            logger.error(
+                "Could not transcribe voice message %s: %s", attachment_id, exc,
+            )
+        else:
+            logger.exception("Failed to process voice message %s", attachment_id)
+        # The conversation may include other people: keep this reply generic and
+        # send the specific cause to Note-to-Self only.
         try:
             await send_reply(
                 config, recipient,
@@ -375,6 +384,13 @@ async def _process_voice_message(
             )
         except Exception:
             logger.exception("Failed to send error reply")
+        if quota_exhausted and _should_send_alert(
+            _ALERT_QUOTA, _alert_cooldown_seconds(config)
+        ):
+            await _send_alert(
+                config, _ALERT_QUOTA,
+                f"⚠️ signal-transcriber: can't transcribe voice notes. {exc}",
+            )
     finally:
         if audio_path and audio_path.exists():
             audio_path.unlink()

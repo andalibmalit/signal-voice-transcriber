@@ -23,6 +23,12 @@ _LOCAL_MODEL_NAMES = {
     "distil-large-v2", "distil-large-v3", "distil-large-v3.5",
 }
 
+_OPENAI_QUOTA_MESSAGE = (
+    "OpenAI credits are exhausted. Top up at "
+    "https://platform.openai.com/settings/organization/billing/ "
+    "(new credits can take a few minutes to apply)."
+)
+
 # Suffixes accepted by the OpenAI Whisper API without conversion
 WHISPER_ACCEPTED_SUFFIXES = frozenset(
     {".m4a", ".mp3", ".mp4", ".ogg", ".wav", ".webm", ".flac"}
@@ -43,6 +49,12 @@ class TranscriptionResult:
     text: str
     segments: list[Segment] | None  # None for cloud backends
     language: str | None
+
+
+class QuotaExhaustedError(Exception):
+    """The transcription provider refused the request because the account is
+    out of credits/quota. Unlike a rate limit, it won't clear on its own: an
+    operator has to act. The message says what to do, for an operator alert."""
 
 
 class TranscriptionBackend(Protocol):
@@ -135,18 +147,25 @@ class OpenAIWhisperBackend:
                 whisper_input = audio_path
 
             def _run() -> TranscriptionResult:
+                from openai import OpenAI, RateLimitError
                 if self._client is None:
-                    from openai import OpenAI
                     self._client = OpenAI(
                         api_key=self._config.openai_api_key,
                         timeout=self._config.openai_timeout,
                     )
-                with open(whisper_input, "rb") as f:
-                    text = self._client.audio.transcriptions.create(
-                        model=self._model,
-                        file=f,
-                        response_format="text",
-                    )
+                try:
+                    with open(whisper_input, "rb") as f:
+                        text = self._client.audio.transcriptions.create(
+                            model=self._model,
+                            file=f,
+                            response_format="text",
+                        )
+                except RateLimitError as exc:
+                    # 429 insufficient_quota = credits exhausted; any other 429
+                    # is an ordinary (transient) rate limit and propagates as-is.
+                    if "insufficient_quota" in (exc.type, exc.code):
+                        raise QuotaExhaustedError(_OPENAI_QUOTA_MESSAGE) from exc
+                    raise
                 return TranscriptionResult(text=text, segments=None, language=None)
 
             return await loop.run_in_executor(None, _run)

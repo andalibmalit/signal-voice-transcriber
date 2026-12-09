@@ -139,6 +139,53 @@ async def test_openai_backend_transcribes():
     assert call_kwargs["response_format"] == "text"
 
 
+def _openai_429(type_: str, code: str):
+    """A real openai.RateLimitError as the SDK raises it for a 429."""
+    import httpx
+    import openai
+    request = httpx.Request("POST", "https://api.openai.com/v1/audio/transcriptions")
+    body = {"message": "429", "type": type_, "param": None, "code": code}
+    return openai.RateLimitError(
+        "429", response=httpx.Response(429, request=request), body=body,
+    )
+
+
+@pytest.mark.parametrize("type_, code", [
+    ("insufficient_quota", "credit_balance_exhausted"),  # current API shape
+    ("x", "insufficient_quota"),                          # older API shape
+])
+async def test_openai_backend_quota_exhausted(type_, code):
+    """429 insufficient_quota becomes QuotaExhaustedError with an actionable message."""
+    from signal_transcriber.backends import OpenAIWhisperBackend, QuotaExhaustedError
+    mock_client = MagicMock()
+    mock_client.audio.transcriptions.create.side_effect = _openai_429(type_, code)
+
+    with patch("openai.OpenAI", return_value=mock_client), \
+         patch("builtins.open", mock_open(read_data=b"audio")):
+        backend = OpenAIWhisperBackend(_make_config(whisper_model="whisper-1"))
+        with pytest.raises(QuotaExhaustedError) as excinfo:
+            await backend.transcribe(Path("/tmp/test.m4a"))
+
+    assert "credits are exhausted" in str(excinfo.value)
+    assert "platform.openai.com/settings/organization/billing" in str(excinfo.value)
+
+
+async def test_openai_backend_rate_limit_propagates():
+    """An ordinary 429 rate limit is transient: it propagates unchanged."""
+    import openai
+    from signal_transcriber.backends import OpenAIWhisperBackend
+    mock_client = MagicMock()
+    mock_client.audio.transcriptions.create.side_effect = _openai_429(
+        "requests", "rate_limit_exceeded",
+    )
+
+    with patch("openai.OpenAI", return_value=mock_client), \
+         patch("builtins.open", mock_open(read_data=b"audio")):
+        backend = OpenAIWhisperBackend(_make_config(whisper_model="whisper-1"))
+        with pytest.raises(openai.RateLimitError):
+            await backend.transcribe(Path("/tmp/test.m4a"))
+
+
 async def test_openai_backend_converts_non_standard_format():
     from signal_transcriber.backends import OpenAIWhisperBackend
     config = _make_config(whisper_model="whisper-1")
